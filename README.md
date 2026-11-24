@@ -1,0 +1,111 @@
+# ffs_ros2
+
+[Fast-FoundationStereo](https://github.com/NVlabs/Fast-FoundationStereo) の TensorRT エンジンでステレオ深度を推定する ROS 2 Humble パッケージです（C++ / CUDA）。
+
+**センサー非依存**: ノードのコードにはカメラ固有の処理がありません。カメラごとの違いは、すべて `config/` の YAML 1 つにまとめています（入力トピック名、rectify 方式、基線長の取得方法、深度レンジなど）。カメラを切り替えるときは、launch 引数 `config_file` で YAML を選ぶだけです。
+
+現時点で用意している設定は RealSense D405 用（`config/d405.yaml`）だけです。
+
+| 項目 | 内容 |
+|---|---|
+| 動作環境 | Ubuntu 22.04 / ROS 2 Humble / CUDA 12.9 / TensorRT 10.16 |
+| 入力 | 左右画像（`mono8` / `rgb8` / `bgr8` / `rgba8` / `bgra8`）と左右の `CameraInfo` |
+| 出力 | 深度画像（`32FC1`［m］または `16UC1`［mm］）、深度用 `CameraInfo`、XYZRGB 点群 |
+
+カメラドライバはこの launch では起動しません。別途起動してください。
+
+## ビルド
+
+```bash
+cd <workspace>
+source /opt/ros/humble/setup.bash
+colcon build --packages-select ffs_ros2 --cmake-args -DCMAKE_BUILD_TYPE=Release
+source install/setup.bash
+```
+
+- CUDA アーキテクチャの既定は `86`（RTX 30 系）です。別の GPU では `-DCMAKE_CUDA_ARCHITECTURES=89` のように指定してください。
+- TensorRT は apt 版（`libnvinfer-dev`）を自動で検出します。それ以外の場所にある場合は `-DTENSORRT_ROOT=...` を指定してください。
+
+## TensorRT エンジン
+
+エンジンのパスは launch 引数 `engine_path` で渡します（必須）。
+エンジンは TensorRT のバージョンと GPU に依存するため、実行する PC 上で作成する必要があります。
+
+次の 2 種類のエンジン形式に対応しています。どちらの形式かは、エンジンの入出力テンソル名から自動で判別します。
+
+| 形式 | I/O | 入力の正規化 |
+|---|---|---|
+| single ONNX | `left_image`, `right_image` → `disparity` | ImageNet 正規化（ノード内で実施） |
+| plugin ONNX | `left`, `right` → `disp` | なし（`FFSGWCVolume` プラグインを同梱） |
+
+- 入力画像は、アスペクト比を保ったままエンジンの解像度に縮小し、余白をパディングしてから推論します。深度は入力と同じ解像度で返します。
+- エンジンの解像度はカメラのアスペクト比に近いものを選ぶと無駄が少なくなります。
+
+## 起動（RealSense D405）
+
+ターミナル 1：カメラドライバ（realsense-ros の `realsense2_camera`）を、左右の IR（infra1 / infra2）を有効にして起動します。
+
+```bash
+ros2 launch realsense2_camera rs_launch.py enable_infra1:=true enable_infra2:=true
+```
+
+ターミナル 2：このパッケージのノードを起動します。
+
+```bash
+ros2 launch ffs_ros2 ffs.launch.py engine_path:=/path/to/model.engine config_file:=d405.yaml
+```
+
+### launch 引数
+
+| 引数 | 既定値 | 説明 |
+|---|---|---|
+| `engine_path` | （必須） | TensorRT エンジンのファイル |
+| `config_file` | `d405.yaml` | パラメータ YAML。ファイル名だけならこのパッケージの `config/` から探し、パスならそのファイルを使う |
+| `output_namespace` | `ffs` | このノードと配信トピックの名前空間 |
+
+### トピック（`output_namespace:=ffs` の場合）
+
+| 方向 | トピック | 型 |
+|---|---|---|
+| 購読 | YAML の `input_topics.left_image`, `input_topics.right_image` | `sensor_msgs/Image` |
+| 購読 | YAML の `input_topics.left_camera_info`, `input_topics.right_camera_info` | `sensor_msgs/CameraInfo` |
+| 配信 | `/ffs/depth/image` | `sensor_msgs/Image`（`32FC1`：無効値 NaN／`16UC1`：無効値 0） |
+| 配信 | `/ffs/depth/camera_info` | `sensor_msgs/CameraInfo`（rectify 後の左カメラ） |
+| 配信 | `/ffs/points` | `sensor_msgs/PointCloud2`（organized XYZRGB、購読者がいるときだけ生成） |
+
+推論がカメラのフレームレートに追いつかない場合は、古いフレームを捨てて常に最新のペアを処理します。処理状況（出力レート、ドロップ数、GPU 時間、遅延）は `stats_period` 秒ごとにログへ出力します。
+
+## パラメータ（config/*.yaml）
+
+ノードのパラメータは `engine_path` を除き、すべて YAML で設定します。コード側には既定値がありません。
+YAML にキーが欠けていたり型が違っていたりすると、起動時にエラーで止まります。浮動小数点の値は `1.0` のように小数点付きで書いてください。
+
+| パラメータ | 説明 |
+|---|---|
+| `engine_path` | エンジンファイル。PC ごとに異なるため YAML には書かず、launch 引数で渡します |
+| `input_topics.left_image`, `input_topics.right_image` | 購読する左右画像のトピック名（絶対名） |
+| `input_topics.left_camera_info`, `input_topics.right_camera_info` | 購読する左右 CameraInfo のトピック名（絶対名） |
+| `warmup_iterations` | 起動時に行うダミー推論の回数 |
+| `input_normalization` | `auto` / `imagenet` / `none` |
+| `rectify.mode` | `none`：入力が rectify 済み（RealSense の `image_rect_raw`）<br>`camera_info`：各 CameraInfo の K, D, R, P で歪み補正と rectify を行う<br>`stereo_rectify`：K, D と、TF から得た左右の外部パラメータを使って `cv::stereoRectify` で R, P を計算する |
+| `baseline.source` | `auto`（右 CameraInfo の P[3] → TF → `fallback_m` の順に試す）/ `camera_info` / `tf` / `param` |
+| `baseline.fallback_m` | 基線長の予備値［m］（0 なら使わない） |
+| `min_depth`, `max_depth` | この範囲外の深度は無効値にする［m］ |
+| `remove_invisible` | 右画像の外側に対応点が落ちる画素を無効にする |
+| `depth_encoding` | `32FC1` / `16UC1` |
+| `publish_pointcloud`, `pointcloud.decimation` | 点群を出力するか、および間引き率 |
+| `frame_id_override` | 出力の `frame_id`（空なら左画像の `frame_id` を使う） |
+| `sync.queue_size`, `sync.slop` | 左右画像の ApproximateTime 同期の設定 |
+| `qos.reliability`, `qos.depth` | 購読側の QoS（`best_effort` なら reliable / best_effort どちらの配信側とも接続できる） |
+| `stats_period` | 処理状況をログに出す間隔［s］（0 で無効） |
+
+採用した基線長と、その取得元は起動時にログへ出力されます。D405 の場合は `infra2/camera_info` の P[3] から取得します。
+
+### 新しいカメラを追加する
+
+`config/d405.yaml` をコピーし、`input_topics.*`、`rectify.mode`、`baseline.*`、深度レンジを調整します。
+`config/` に置いた場合はパッケージを再ビルドすると `config_file:=<ファイル名>` で選べます。任意の場所に置いて `config_file:=/path/to/my.yaml` と指定することもできます。
+
+## ライセンス
+
+`src/gwc_volume_plugin.cpp`、`src/gwc_kernels.cu`、`src/ffs_gwc_plugin.hpp` と、`src/kernels.cu` および `src/trt_stereo_engine.cpp` の一部は NVlabs/Fast-FoundationStereo から流用しています。これらは **NVIDIA Source Code License**（`LICENSE.NVIDIA`、非商用利用に限る）の対象です。研究用の重みも同様に非商用です。商用利用の場合は C-Fast-FoundationStereo と NVIDIA TAO を参照してください。
