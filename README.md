@@ -30,6 +30,7 @@ source install/setup.bash
 
 エンジンのパスは launch 引数 `engine_path` で渡します（必須）。
 エンジンは TensorRT のバージョンと GPU に依存するため、実行する PC 上で作成する必要があります。
+NVIDIA 公式の ONNX（C-Fast-FoundationStereo）のダウンロードとエンジンへの変換は、[models/README.md](models/README.md) の手順で行えます。
 
 次の 2 種類のエンジン形式に対応しています。どちらの形式かは、エンジンの入出力テンソル名から自動で判別します。
 
@@ -52,7 +53,8 @@ ros2 launch realsense2_camera rs_launch.py enable_infra1:=true enable_infra2:=tr
 ターミナル 2：このパッケージのノードを起動します。
 
 ```bash
-ros2 launch ffs_ros2 ffs.launch.py engine_path:=/path/to/model.engine config_file:=d405.yaml
+ros2 launch ffs_ros2 ffs.launch.py config_file:=d405.yaml \
+  engine_path:=<ffs_ros2 のディレクトリ>/models/engines/c_fast_foundationstereo_bp2_dynbatch_480x736_fp16.engine
 ```
 
 ### launch 引数

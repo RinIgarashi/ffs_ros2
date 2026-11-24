@@ -191,12 +191,19 @@ void TrtStereoEngine::loadEngine(const std::string & path)
     }
   }
   const auto dims = engine_->getTensorShape(left_name_.c_str());
-  if (dims.nbDims != 4 || dims.d[1] != 3 || dims.d[2] <= 0 || dims.d[3] <= 0) {
+  if (dims.nbDims != 4 || dims.d[0] != 1 || dims.d[1] != 3 || dims.d[2] <= 0 || dims.d[3] <= 0) {
     throw std::runtime_error(
-            "[ffs_ros2] Input tensor must have a static shape [1,3,H,W] (dynamic shapes unsupported)");
+            "[ffs_ros2] Input tensor must have a static shape [1,3,H,W]. For ONNX models with "
+            "dynamic dimensions, build the engine with models/build_engine.sh (fixes the shape)");
   }
   model_h_ = static_cast<int>(dims.d[2]);
   model_w_ = static_cast<int>(dims.d[3]);
+  const auto out_dims = engine_->getTensorShape(disp_name_.c_str());
+  int64_t out_count = 1;
+  for (int i = 0; i < out_dims.nbDims; ++i) {out_count *= out_dims.d[i];}
+  if (out_count != static_cast<int64_t>(model_h_) * model_w_) {
+    throw std::runtime_error("[ffs_ros2] Disparity output must have H x W elements");
+  }
 
   const auto dt = engine_->getTensorDataType(disp_name_.c_str());
   if (dt == nvinfer1::DataType::kHALF) {
