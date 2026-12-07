@@ -10,6 +10,7 @@
 |---|---|
 | RealSense D405 | `d405.yaml` |
 | RealSense D435i / D435 | `d435i.yaml`（IMU は使わないので D435 にもそのまま使えます） |
+| Orbbec Gemini 305 | `gemini305.yaml` |
 
 | 項目 | 内容 |
 |---|---|
@@ -47,22 +48,36 @@ NVIDIA 公式の ONNX（C-Fast-FoundationStereo）のダウンロードとエン
 - 入力画像は、アスペクト比を保ったままエンジンの解像度に縮小し、余白をパディングしてから推論します。深度は入力と同じ解像度で返します。
 - エンジンの解像度はカメラのアスペクト比に近いものを選ぶと無駄が少なくなります。
 
-## 起動（RealSense D405 / D435i）
+## 起動
 
-ターミナル 1：カメラドライバ（realsense-ros の `realsense2_camera`）を、左右の IR（infra1 / infra2）を有効にして起動します。D405 と D435i で同じコマンドです。
+ターミナル 1 でカメラドライバを、ターミナル 2 でこのパッケージのノードを起動します。
+
+### ターミナル 1：カメラドライバ
+
+**RealSense D405 / D435i**：realsense-ros の `realsense2_camera` を、左右の IR（infra1 / infra2）を有効にして起動します。
 
 ```bash
 ros2 launch realsense2_camera rs_launch.py enable_infra1:=true enable_infra2:=true
 ```
 
-ターミナル 2：このパッケージのノードを起動します。`config_file` はカメラに合わせて選びます（D405 は `d405.yaml`、D435i は `d435i.yaml`）。
+D435i の IR 画像にはプロジェクタのドットパターンが写ります。オフにする場合は、起動中に `ros2 param set /camera/camera depth_module.emitter_enabled 0` を実行します。
+
+**Orbbec Gemini 305**：OrbbecSDK_ROS2 の `orbbec_camera` を、左右カラーのプリセットで起動します。
+
+```bash
+ros2 launch orbbec_camera gemini_301_series.launch.py config_file_path:=gemini305_dual_color.yaml
+```
+
+Gemini 305 の左右画像は rectify されていないため、ノード内で歪み補正と rectify を行います（`rectify.mode: stereo_rectify`）。左右カメラの位置関係はドライバが配信する TF から取得します。
+
+### ターミナル 2：ffs_ros2
+
+`config_file` はカメラに合わせて選びます（冒頭の表を参照）。
 
 ```bash
 ros2 launch ffs_ros2 ffs.launch.py config_file:=d405.yaml \
   engine_path:=<ffs_ros2 のディレクトリ>/models/engines/c_fast_foundationstereo_bp2_dynbatch_480x736_fp16.engine
 ```
-
-D435i の IR 画像にはプロジェクタのドットパターンが写ります。オフにする場合は、起動中に `ros2 param set /camera/camera depth_module.emitter_enabled 0` を実行します。
 
 ### launch 引数
 
@@ -108,7 +123,7 @@ YAML にキーが欠けていたり型が違っていたりすると、起動時
 | `qos.reliability`, `qos.depth` | 購読側の QoS（`best_effort` なら reliable / best_effort どちらの配信側とも接続できる） |
 | `stats_period` | 処理状況をログに出す間隔［s］（0 で無効） |
 
-採用した基線長と、その取得元は起動時にログへ出力されます。RealSense（D405 / D435i）の場合は `infra2/camera_info` の P[3] から取得します。
+採用した基線長と、その取得元は起動時にログへ出力されます。RealSense（D405 / D435i）の場合は `infra2/camera_info` の P[3] から、Gemini 305 の場合は rectify に使った TF の外部パラメータから取得します。
 
 ### 新しいカメラを追加する
 
