@@ -38,6 +38,13 @@ struct StereoParams
   int cloud_decimation = 1;
 };
 
+/// Optional color camera used to colorize the point cloud (see cuda::ColorCamera).
+struct ColorInput
+{
+  HostImage image;
+  cuda::ColorCamera camera;
+};
+
 /// Host output buffers (nullptr = not requested). Sizes are the caller's responsibility:
 ///   depth_f32: H*W floats, depth_u16: H*W uint16, cloud: ceil(H/d)*ceil(W/d) points.
 struct StereoOutputs
@@ -52,6 +59,9 @@ class TrtStereoEngine
 public:
   enum class Normalization { kAuto, kImageNet, kNone };
   using LogFn = std::function<void (int severity, const std::string & msg)>;  // 0=err,1=warn,2=info
+  /// Called once the depth is ready (after inference), so that a color image that arrives
+  /// later than the stereo pair can still be used. Returns nullptr to use the left image colors.
+  using ColorProvider = std::function<const ColorInput * ()>;
 
   TrtStereoEngine(const std::string & engine_path, Normalization normalization, LogFn log = nullptr);
   ~TrtStereoEngine();
@@ -59,10 +69,11 @@ public:
   TrtStereoEngine & operator=(const TrtStereoEngine &) = delete;
 
   /// Full pipeline: upload -> preprocess -> TRT -> disparity -> depth (+ cloud) -> download.
-  /// Blocking (synchronizes the internal stream before returning).
+  /// `color` (optional) supplies a separate camera to colorize the cloud; without it the cloud
+  /// takes its color from the left image. Blocking (synchronizes the internal stream).
   void process(
     const HostImage & left, const HostImage & right, const StereoParams & params,
-    const StereoOutputs & outputs);
+    const StereoOutputs & outputs, const ColorProvider & color = nullptr);
 
   /// Run inference on synthetic input `iterations` times (TRT lazy init / autotuning).
   void warmup(int iterations);
@@ -110,6 +121,10 @@ private:
   size_t pix_capacity_ = 0;
   cuda::PointXYZRGB * d_cloud_ = nullptr;
   size_t cloud_capacity_ = 0;
+  uint8_t * d_color_u8_ = nullptr;
+  size_t color_capacity_ = 0;
+  int * d_zbuf_ = nullptr;
+  size_t zbuf_capacity_ = 0;
 
   float last_gpu_ms_ = 0.f;
 };

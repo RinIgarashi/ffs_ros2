@@ -93,6 +93,7 @@ ros2 launch ffs_ros2 ffs.launch.py config_file:=d405.yaml \
 |---|---|---|
 | 購読 | YAML の `input_topics.left_image`, `input_topics.right_image` | `sensor_msgs/Image` |
 | 購読 | YAML の `input_topics.left_camera_info`, `input_topics.right_camera_info` | `sensor_msgs/CameraInfo` |
+| 購読 | YAML の `input_topics.color_image`, `input_topics.color_camera_info`（`pointcloud.color.source: camera` のときだけ） | `sensor_msgs/Image`, `sensor_msgs/CameraInfo` |
 | 配信 | `/ffs/depth/image` | `sensor_msgs/Image`（`32FC1`：無効値 NaN／`16UC1`：無効値 0） |
 | 配信 | `/ffs/depth/camera_info` | `sensor_msgs/CameraInfo`（rectify 後の左カメラ） |
 | 配信 | `/ffs/points` | `sensor_msgs/PointCloud2`（organized XYZRGB、購読者がいるときだけ生成） |
@@ -109,6 +110,7 @@ YAML にキーが欠けていたり型が違っていたりすると、起動時
 | `engine_path` | エンジンファイル。PC ごとに異なるため YAML には書かず、launch 引数で渡します |
 | `input_topics.left_image`, `input_topics.right_image` | 購読する左右画像のトピック名（絶対名） |
 | `input_topics.left_camera_info`, `input_topics.right_camera_info` | 購読する左右 CameraInfo のトピック名（絶対名） |
+| `input_topics.color_image`, `input_topics.color_camera_info` | 点群の色に使うカラーカメラの画像と CameraInfo のトピック名（`pointcloud.color.source: camera` のときだけ使用。それ以外は `""`） |
 | `warmup_iterations` | 起動時に行うダミー推論の回数 |
 | `input_normalization` | `auto` / `imagenet` / `none` |
 | `rectify.mode` | `none`：入力が rectify 済み（RealSense の `image_rect_raw`）<br>`camera_info`：各 CameraInfo の K, D, R, P で歪み補正と rectify を行う<br>`stereo_rectify`：K, D と、TF から得た左右の外部パラメータを使って `cv::stereoRectify` で R, P を計算する |
@@ -118,6 +120,8 @@ YAML にキーが欠けていたり型が違っていたりすると、起動時
 | `remove_invisible` | 右画像の外側に対応点が落ちる画素を無効にする |
 | `depth_encoding` | `32FC1` / `16UC1` |
 | `publish_pointcloud`, `pointcloud.decimation` | 点群を出力するか、および間引き率 |
+| `pointcloud.color.source` | 点群の色の取得元。`left_image`：左の入力画像 / `camera`：別のカラーカメラ（下の「点群の色」を参照） |
+| `pointcloud.color.max_time_diff` | `camera` のとき、ステレオ画像とカラー画像の時刻差の上限［s］。超えたフレームは左の入力画像の色を使う |
 | `frame_id_override` | 出力の `frame_id`（空なら左画像の `frame_id` を使う） |
 | `sync.queue_size`, `sync.slop` | 左右画像の ApproximateTime 同期の設定 |
 | `qos.reliability`, `qos.depth` | 購読側の QoS（`best_effort` なら reliable / best_effort どちらの配信側とも接続できる） |
@@ -125,9 +129,24 @@ YAML にキーが欠けていたり型が違っていたりすると、起動時
 
 採用した基線長と、その取得元は起動時にログへ出力されます。RealSense（D405 / D435i）の場合は `infra2/camera_info` の P[3] から、Gemini 305 の場合は rectify に使った TF の外部パラメータから取得します。
 
+### 点群の色
+
+点群の各点の色は、`pointcloud.color.source` で選んだ画像から取ります。
+
+| `source` | 色の取り方 | 使う設定 |
+|---|---|---|
+| `left_image` | 左の入力画像（rectify 後）の同じ画素の色。入力がモノクロなら灰色になる | `gemini305.yaml`（左右カラーのステレオ） |
+| `camera` | 点をカラーカメラの画像に投影し、その画素の色を取る。カラーカメラの K, D は CameraInfo から、左カメラとの位置関係は TF から取得する | `d405.yaml`, `d435i.yaml`（IR はモノクロで、カラーは別ストリーム） |
+
+`camera` の場合の動作は次のとおりです。
+
+- カラーカメラに写らない点（画角の外、手前の物体に隠れる点）は削除せず、左の入力画像の色（IR なら灰色）のまま残します。
+- カラー画像はステレオ画像と同期させず、時刻が最も近いものを使います。カラーカメラがローリングシャッターの場合（D435i など）や時刻がずれている場合は、動いている物体の色が少しずれることがあります。
+- 対応する歪みモデルは `plumb_bob` と `rational_polynomial` です。
+
 ### 新しいカメラを追加する
 
-`config/d405.yaml` をコピーし、`input_topics.*`、`rectify.mode`、`baseline.*`、深度レンジを調整します。
+`config/d405.yaml` をコピーし、`input_topics.*`、`rectify.mode`、`baseline.*`、`pointcloud.color.*`、深度レンジを調整します。
 `config/` に置いた場合はパッケージを再ビルドすると `config_file:=<ファイル名>` で選べます。任意の場所に置いて `config_file:=/path/to/my.yaml` と指定することもできます。
 
 ## ライセンス

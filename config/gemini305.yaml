@@ -14,6 +14,8 @@
       left_camera_info: "/camera/left_color/camera_info"
       right_image: "/camera/right_color/image_raw"
       right_camera_info: "/camera/right_color/camera_info"
+      color_image: ""                # unused (pointcloud.color.source: left_image)
+      color_camera_info: ""
     sync:
       queue_size: 5
       slop: 0.005                    # [s] max left/right stamp difference
@@ -39,8 +41,11 @@
     # ---- output ----
     depth_encoding: "16UC1"          # 16UC1 [mm, 0 invalid] | 32FC1 [m, NaN invalid]
     remove_invisible: true           # drop pixels whose match falls outside the right image
-    publish_pointcloud: true         # organized XYZRGB, colored by the (rectified) left image
+    publish_pointcloud: true         # organized XYZRGB
     pointcloud:
       decimation: 1
+      color:
+        source: "left_image"         # the stereo input is already color
+        max_time_diff: 0.05          # [s] (used by source: camera only)
     frame_id_override: ""            # empty: use the left image frame_id
     stats_period: 5.0                # [s] status log interval, 0 disables

@@ -139,40 +139,134 @@ __global__ void depthToU16Kernel(const float * __restrict__ depth, uint16_t * __
   out[i] = (isfinite(mm) && mm > 0.f && mm <= 65535.f) ? static_cast<uint16_t>(mm) : 0;
 }
 
-__global__ void depthToPointCloudKernel(
-  const float * __restrict__ depth, int height, int width,
-  const uint8_t * __restrict__ color, int c_step, int c_channels, bool c_bgr,
-  float fx, float fy, float cx, float cy, Rot3 rot, int dec, int out_w, int out_h,
-  PointXYZRGB * __restrict__ out)
+// Occlusion test tolerance: a point keeps the color camera's color when its depth (in the
+// color camera) is within kOccRel * z + kOccAbs of the nearest point seen in that z-buffer cell.
+constexpr float kOccRel = 0.02f;
+constexpr float kOccAbs = 0.01f;  // [m]
+
+struct CloudGeometry
+{
+  const float * depth;
+  int height;
+  int width;
+  float fx;
+  float fy;
+  float cx;
+  float cy;
+  Rot3 rot;
+  int dec;
+  int out_w;
+  int out_h;
+};
+
+/// Back-project output grid cell (u, v) into the output frame. Returns false for invalid depth.
+__device__ __forceinline__ bool cloudPoint(const CloudGeometry & g, int u, int v, float3 & p)
+{
+  const int x = u * g.dec;
+  const int y = v * g.dec;
+  const float z = g.depth[y * g.width + x];
+  if (!isfinite(z)) {return false;}
+  const float xr = (x - g.cx) * z / g.fx;
+  const float yr = (y - g.cy) * z / g.fy;
+  p.x = g.rot.m[0] * xr + g.rot.m[1] * yr + g.rot.m[2] * z;
+  p.y = g.rot.m[3] * xr + g.rot.m[4] * yr + g.rot.m[5] * z;
+  p.z = g.rot.m[6] * xr + g.rot.m[7] * yr + g.rot.m[8] * z;
+  return true;
+}
+
+/// Project an output-frame point into the color image (OpenCV pinhole + distortion model).
+/// Returns false when the point is behind the camera or outside the image.
+__device__ __forceinline__ bool projectToColor(
+  const ColorProjection & cp, const float3 & p, int & px, int & py, float & zc)
+{
+  const ColorCamera & c = cp.camera;
+  const float X = c.R[0] * p.x + c.R[1] * p.y + c.R[2] * p.z + c.t[0];
+  const float Y = c.R[3] * p.x + c.R[4] * p.y + c.R[5] * p.z + c.t[1];
+  const float Z = c.R[6] * p.x + c.R[7] * p.y + c.R[8] * p.z + c.t[2];
+  if (!(Z > 1e-6f)) {return false;}
+  const float x = X / Z;
+  const float y = Y / Z;
+  const float r2 = x * x + y * y;
+  if (r2 > c.max_r2) {return false;}
+  const float * d = c.dist;
+  const float radial = (1.f + r2 * (d[0] + r2 * (d[1] + r2 * d[4]))) /
+    (1.f + r2 * (d[5] + r2 * (d[6] + r2 * d[7])));
+  const float xd = x * radial + 2.f * d[2] * x * y + d[3] * (r2 + 2.f * x * x);
+  const float yd = y * radial + d[2] * (r2 + 2.f * y * y) + 2.f * d[3] * x * y;
+  px = __float2int_rn(c.fx * xd + c.cx);
+  py = __float2int_rn(c.fy * yd + c.cy);
+  zc = Z;
+  return px >= 0 && py >= 0 && px < cp.layout.width && py < cp.layout.height;
+}
+
+/// Pass 1: nearest depth per color pixel (positive floats compare as ints). Each point covers
+/// a (2r+1)^2 footprint so that sparse points of a surface still hide what is behind it.
+__global__ void colorZBufferKernel(CloudGeometry g, ColorProjection cp)
 {
   const int u = blockIdx.x * blockDim.x + threadIdx.x;
   const int v = blockIdx.y * blockDim.y + threadIdx.y;
-  if (u >= out_w || v >= out_h) {return;}
-  const int x = u * dec;
-  const int y = v * dec;
+  if (u >= g.out_w || v >= g.out_h) {return;}
+  float3 p;
+  int px, py;
+  float zc;
+  if (!cloudPoint(g, u, v, p) || !projectToColor(cp, p, px, py, zc)) {return;}
+  const int r = cp.splat_radius;
+  const int zi = __float_as_int(zc);
+  for (int y = max(0, py - r); y <= min(cp.layout.height - 1, py + r); ++y) {
+    for (int x = max(0, px - r); x <= min(cp.layout.width - 1, px + r); ++x) {
+      atomicMin(cp.zbuf + y * cp.layout.width + x, zi);
+    }
+  }
+}
 
-  PointXYZRGB p;
-  const float z = depth[y * width + x];
-  if (isfinite(z)) {
-    const float xr = (x - cx) * z / fx;
-    const float yr = (y - cy) * z / fy;
-    p.x = rot.m[0] * xr + rot.m[1] * yr + rot.m[2] * z;
-    p.y = rot.m[3] * xr + rot.m[4] * yr + rot.m[5] * z;
-    p.z = rot.m[6] * xr + rot.m[7] * yr + rot.m[8] * z;
+__device__ __forceinline__ uint32_t packRgb(
+  const uint8_t * img, int step, int channels, bool bgr, int x, int y)
+{
+  const uint8_t * px = img + static_cast<size_t>(y) * step + x * channels;
+  const uint32_t r = px[srcChannelIndex(0, channels, bgr)];
+  const uint32_t g = px[srcChannelIndex(1, channels, bgr)];
+  const uint32_t b = px[srcChannelIndex(2, channels, bgr)];
+  return (r << 16) | (g << 8) | b;
+}
+
+/// Pass 2: write points; color from the color camera if visible there, else from the left image.
+__global__ void depthToPointCloudKernel(
+  CloudGeometry g, const uint8_t * __restrict__ color, int c_step, int c_channels, bool c_bgr,
+  bool use_proj, ColorProjection cp, PointXYZRGB * __restrict__ out)
+{
+  const int u = blockIdx.x * blockDim.x + threadIdx.x;
+  const int v = blockIdx.y * blockDim.y + threadIdx.y;
+  if (u >= g.out_w || v >= g.out_h) {return;}
+
+  PointXYZRGB o;
+  float3 p;
+  const bool valid = cloudPoint(g, u, v, p);
+  if (valid) {
+    o.x = p.x;
+    o.y = p.y;
+    o.z = p.z;
   } else {
-    p.x = p.y = p.z = CUDART_NAN_F;
+    o.x = o.y = o.z = CUDART_NAN_F;
   }
 
   uint32_t rgb = 0;
-  if (color) {
-    const uint8_t * px = color + static_cast<size_t>(y) * c_step + x * c_channels;
-    const uint32_t r = px[srcChannelIndex(0, c_channels, c_bgr)];
-    const uint32_t g = px[srcChannelIndex(1, c_channels, c_bgr)];
-    const uint32_t b = px[srcChannelIndex(2, c_channels, c_bgr)];
-    rgb = (r << 16) | (g << 8) | b;
+  bool done = false;
+  if (use_proj && valid) {
+    int px, py;
+    float zc;
+    if (projectToColor(cp, p, px, py, zc)) {
+      const float znear = __int_as_float(cp.zbuf[py * cp.layout.width + px]);
+      if (zc <= znear + kOccRel * znear + kOccAbs) {
+        rgb = packRgb(cp.image, cp.layout.step, cp.layout.channels, cp.layout.bgr, px, py);
+        done = true;
+      }
+    }
   }
-  p.rgb = __uint_as_float(rgb);
-  out[v * out_w + u] = p;
+  if (!done && color) {
+    rgb = packRgb(color, c_step, c_channels, c_bgr, u * g.dec, v * g.dec);
+  }
+  o.rgb = __uint_as_float(rgb);
+  out[v * g.out_w + u] = o;
 }
 
 }  // namespace
@@ -224,17 +318,34 @@ void launchDepthToPointCloud(
   const float * depth, int height, int width,
   const uint8_t * color, const ImageLayout & cl,
   float fx, float fy, float cx, float cy, const float rot_out[9], int decimation,
-  PointXYZRGB * out, cudaStream_t stream)
+  const ColorProjection * proj, PointXYZRGB * out, cudaStream_t stream)
 {
-  const int dec = decimation < 1 ? 1 : decimation;
-  const int out_w = (width + dec - 1) / dec;
-  const int out_h = (height + dec - 1) / dec;
-  Rot3 rot;
-  for (int i = 0; i < 9; ++i) {rot.m[i] = rot_out[i];}
+  CloudGeometry g;
+  g.depth = depth;
+  g.height = height;
+  g.width = width;
+  g.fx = fx;
+  g.fy = fy;
+  g.cx = cx;
+  g.cy = cy;
+  for (int i = 0; i < 9; ++i) {g.rot.m[i] = rot_out[i];}
+  g.dec = decimation < 1 ? 1 : decimation;
+  g.out_w = (width + g.dec - 1) / g.dec;
+  g.out_h = (height + g.dec - 1) / g.dec;
+
   const dim3 blk(32, 8);
-  depthToPointCloudKernel<<<grid2d(out_w, out_h, blk), blk, 0, stream>>>(
-    depth, height, width, color, cl.step, cl.channels, cl.bgr,
-    fx, fy, cx, cy, rot, dec, out_w, out_h, out);
+  const dim3 grd = grid2d(g.out_w, g.out_h, blk);
+  ColorProjection cp;
+  if (proj) {
+    cp = *proj;
+    // 0x7f7f7f7f is a large positive float: "nothing seen yet".
+    cudaMemsetAsync(
+      cp.zbuf, 0x7f, static_cast<size_t>(cp.layout.width) * cp.layout.height * sizeof(int),
+      stream);
+    colorZBufferKernel<<<grd, blk, 0, stream>>>(g, cp);
+  }
+  depthToPointCloudKernel<<<grd, blk, 0, stream>>>(
+    g, color, cl.step, cl.channels, cl.bgr, proj != nullptr, cp, out);
 }
 
 }  // namespace cuda

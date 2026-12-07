@@ -119,6 +119,8 @@ TrtStereoEngine::~TrtStereoEngine()
   freeDevice(d_depth_);
   freeDevice(d_depth_u16_);
   freeDevice(d_cloud_);
+  freeDevice(d_color_u8_);
+  freeDevice(d_zbuf_);
   if (ev_start_) {cudaEventDestroy(ev_start_);}
   if (ev_stop_) {cudaEventDestroy(ev_stop_);}
   if (stream_) {cudaStreamDestroy(stream_);}
@@ -254,7 +256,7 @@ void TrtStereoEngine::runModel(int in_h, int in_w)
 
 void TrtStereoEngine::process(
   const HostImage & left, const HostImage & right, const StereoParams & p,
-  const StereoOutputs & out)
+  const StereoOutputs & out, const ColorProvider & color_provider)
 {
   const auto & ll = left.layout;
   const auto & rl = right.layout;
@@ -316,9 +318,45 @@ void TrtStereoEngine::process(
   if (out.cloud) {
     const int dec = std::max(1, p.cloud_decimation);
     const size_t npts = static_cast<size_t>((H + dec - 1) / dec) * ((W + dec - 1) / dec);
+    const ColorInput * color = nullptr;
+    if (color_provider) {
+      // Pick the color image only after inference (~100 ms): a color frame that arrives later
+      // than the stereo pair (larger image, separate sensor) is then already available.
+      check(cudaStreamSynchronize(stream_), "cudaStreamSynchronize");
+      color = color_provider();
+    }
+    cuda::ColorProjection proj;
+    const bool use_color = color && color->image.data;
+    if (use_color) {
+      const auto & cl = color->image.layout;
+      const size_t crow = static_cast<size_t>(cl.width) * cl.channels;
+      if (crow * cl.height > color_capacity_) {
+        reallocDevice(d_color_u8_, crow * cl.height, "alloc color image");
+        color_capacity_ = crow * cl.height;
+      }
+      check(
+        cudaMemcpy2DAsync(
+          d_color_u8_, crow, color->image.data, cl.step, crow, cl.height, cudaMemcpyHostToDevice,
+          stream_),
+        "upload color image");
+      proj.image = d_color_u8_;
+      proj.layout = cl;
+      proj.layout.step = static_cast<int>(crow);
+      proj.camera = color->camera;
+      // Spacing of neighbouring cloud points in the color image: each point covers half of it
+      // around its projection so that a surface leaves no holes for the background to show.
+      const float px_per_point = color->camera.fx * dec / std::max(p.fx, 1e-3f);
+      proj.splat_radius = static_cast<int>(px_per_point / 2.f);
+      const size_t cells = static_cast<size_t>(cl.width) * cl.height;
+      if (cells > zbuf_capacity_) {
+        reallocDevice(d_zbuf_, cells * sizeof(int), "alloc z-buffer");
+        zbuf_capacity_ = cells;
+      }
+      proj.zbuf = d_zbuf_;
+    }
     cuda::launchDepthToPointCloud(
-      d_depth_, H, W, d_left_u8_, dev, p.fx, p.fy, p.cx, p.cy, p.cloud_rotation, dec, d_cloud_,
-      stream_);
+      d_depth_, H, W, d_left_u8_, dev, p.fx, p.fy, p.cx, p.cy, p.cloud_rotation, dec,
+      use_color ? &proj : nullptr, d_cloud_, stream_);
     check(
       cudaMemcpyAsync(
         out.cloud, d_cloud_, npts * sizeof(cuda::PointXYZRGB), cudaMemcpyDeviceToHost, stream_),

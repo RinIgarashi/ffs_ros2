@@ -13,6 +13,8 @@
       left_camera_info: "/camera/camera/infra1/camera_info"
       right_image: "/camera/camera/infra2/image_rect_raw"
       right_camera_info: "/camera/camera/infra2/camera_info"
+      color_image: "/camera/camera/color/image_raw"           # used by pointcloud.color.source: camera
+      color_camera_info: "/camera/camera/color/camera_info"
     sync:
       queue_size: 5
       slop: 0.005                    # [s] max left/right stamp difference
@@ -38,8 +40,13 @@
     # ---- output ----
     depth_encoding: "16UC1"          # 16UC1 [mm, 0 invalid] (same as realsense-ros) | 32FC1 [m, NaN invalid]
     remove_invisible: true           # drop pixels whose match falls outside the right image
-    publish_pointcloud: true         # organized XYZRGB, colored by the (rectified) left image
+    publish_pointcloud: true         # organized XYZRGB
     pointcloud:
       decimation: 1
+      color:
+        # infra1/infra2 are mono: color the cloud from the color stream (same imager as infra1,
+        # but unrectified). Points it cannot see keep the gray infra1 value.
+        source: "camera"             # left_image | camera
+        max_time_diff: 0.05          # [s] max stamp difference stereo pair <-> color image
     frame_id_override: ""            # empty: use the left image frame_id
     stats_period: 5.0                # [s] status log interval, 0 disables
