@@ -1,39 +1,41 @@
-# モデルの準備
+# Preparing the model
 
-ffs_ros2 で使う TensorRT エンジンを、NVIDIA が公開している ONNX から作る手順です。
-このディレクトリは colcon のビルド対象外です（`COLCON_IGNORE`）。ダウンロードした ONNX（`onnx/`）と生成したエンジン（`engines/`）は git の管理対象外です。
+English | [日本語](README_ja.md)
 
-## 使用するモデル
+How to build the TensorRT engine used by ffs_ros2 from the ONNX published by NVIDIA.
+This directory is excluded from the colcon build (`COLCON_IGNORE`). The downloaded ONNX (`onnx/`) and the generated engines (`engines/`) are not tracked by git.
 
-| 項目 | 内容 |
+## Model
+
+| Item | Details |
 |---|---|
-| モデル | C-Fast-FoundationStereo（[nvidia/c-fast-foundationstereo](https://huggingface.co/nvidia/c-fast-foundationstereo)） |
-| ライセンス | [NVIDIA Open Model Agreement](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-agreement/)（商用利用可） |
-| ONNX | `c_fast_foundationstereo_bp2_dynbatch_480x736.onnx`（入力 480×736 固定、既定）<br>`c_fast_foundationstereo_bp2_dynbatch_dynhw.onnx`（入力解像度を変更可能） |
+| Model | C-Fast-FoundationStereo ([nvidia/c-fast-foundationstereo](https://huggingface.co/nvidia/c-fast-foundationstereo)) |
+| License | [NVIDIA Open Model Agreement](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-agreement/) (commercial use allowed) |
+| ONNX | `c_fast_foundationstereo_bp2_dynbatch_480x736.onnx` (fixed 480×736 input, default)<br>`c_fast_foundationstereo_bp2_dynbatch_dynhw.onnx` (input resolution can be changed) |
 
-`download.sh` は再現性のため、Hugging Face のリビジョンを固定して取得します。
+For reproducibility, `download.sh` fetches a pinned Hugging Face revision.
 
-## 手順
+## Steps
 
 ```bash
-cd <ffs_ros2 のディレクトリ>/models
+cd <ffs_ros2 directory>/models
 
-# 1. ONNX をダウンロード（ライセンスへの同意を求められます）
-./download.sh                      # 480x736 版
-./download.sh --dynhw              # 解像度可変版も取得する場合
+# 1. Download the ONNX (you are asked to accept the license)
+./download.sh                      # 480x736 version
+./download.sh --dynhw              # also fetch the variable-resolution version
 
-# 2. TensorRT エンジンに変換（FP16。RTX 3060 Laptop で約 25 分かかります）
+# 2. Convert to a TensorRT engine (FP16; takes about 25 min on an RTX 3060 Laptop)
 ./build_engine.sh onnx/c_fast_foundationstereo_bp2_dynbatch_480x736.onnx
 #   -> engines/c_fast_foundationstereo_bp2_dynbatch_480x736_fp16.engine
 
-# 解像度可変版は解像度（32 の倍数）を指定
+# For the variable-resolution version, specify the resolution (multiples of 32)
 ./build_engine.sh onnx/c_fast_foundationstereo_bp2_dynbatch_dynhw.onnx --height 480 --width 864
 
-# 3. 生成したエンジンを指定して起動
+# 3. Launch with the generated engine
 ros2 launch ffs_ros2 ffs.launch.py \
-  engine_path:=<ffs_ros2 のディレクトリ>/models/engines/c_fast_foundationstereo_bp2_dynbatch_480x736_fp16.engine
+  engine_path:=<ffs_ros2 directory>/models/engines/c_fast_foundationstereo_bp2_dynbatch_480x736_fp16.engine
 ```
 
-- エンジンは GPU と TensorRT のバージョンに依存します。実行する PC 上で作成し、GPU や TensorRT を変えたら作り直してください。
-- 変換にはシステムの `trtexec`（apt の `libnvinfer-bin`）を使います。ノードと同じ TensorRT でエンジンが作られます。
-- 入力画像はアスペクト比を保ったままエンジンの解像度に縮小して推論されます。D405 / D435i の 848×480 も、Gemini 305 の 1280×800 も、480×736 版でそのまま使えます。
+- An engine depends on the GPU and the TensorRT version. Build it on the PC that runs it, and rebuild it when the GPU or TensorRT changes.
+- The conversion uses the system `trtexec` (`libnvinfer-bin` from apt), so the engine is built with the same TensorRT as the node.
+- Input images are downscaled to the engine resolution with the aspect ratio preserved. Both the 848×480 images of the D405 / D435i and the 1280×800 images of the Gemini 305 work as is with the 480×736 version.
