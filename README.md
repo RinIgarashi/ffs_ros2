@@ -2,6 +2,8 @@
 
 [Fast-FoundationStereo](https://github.com/NVlabs/Fast-FoundationStereo) の TensorRT エンジンでステレオ深度を推定する ROS 2 Humble パッケージです（C++ / CUDA）。
 
+このリポジトリのほぼ全てのコードはClaude Codeによって作成されています。
+
 **センサー非依存**: ノードのコードにはカメラ固有の処理がありません。カメラごとの違いは、すべて `config/` の YAML 1 つにまとめています（入力トピック名、rectify 方式、基線長の取得方法、深度レンジなど）。カメラを切り替えるときは、launch 引数 `config_file` で YAML を選ぶだけです。
 
 現時点で用意している設定は次のとおりです。
